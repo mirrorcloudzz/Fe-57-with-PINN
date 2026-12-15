@@ -1,0 +1,25 @@
+# Python bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Training outputs & checkpoints (keep directory placeholder)
+results/*
+!results/.gitkeep
+runs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

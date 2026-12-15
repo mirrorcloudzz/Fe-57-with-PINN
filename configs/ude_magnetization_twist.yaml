@@ -1,0 +1,45 @@
+# Track 1 (P0) Hybrid UDE Benchmark Scenario B:
+# Continuous surface-to-bulk magnetization canting & in-plane twist theta_M(z), phi_M(z)
+# Probed jointly by pi-pol and sigma-pol across two grazing angles and two escape depths.
+
+scenario: magnetization_twist
+benchmark_npz: data/benchmarks/scenario_magnetization_twist.npz
+output_dir: results/ude_magnetization_twist
+
+grid:
+  z_max_nm: 90.0
+  nz: 28
+  z_power: 1.6
+  dt_ns: 0.25
+  n_fft: 8192
+  t_end_ns: 185.0
+  use_isotropic_prop: false
+
+profile_net:
+  z_surf_scale_nm: 6.0
+  hidden_dim: 32
+  num_layers: 3
+  b_hf_bounds: [0.0, 42.0]
+  b_hf_init: 33.0
+  theta_init_deg: 90.0
+  phi_init_deg: 45.0
+  learn_b_hf: false
+  learn_theta: true
+  learn_phi: true
+  learn_t0: false
+  t0_init_ns: 0.0
+  learn_b2: true
+  b2_init: 0.03
+  b2_bounds: [-0.05, 0.20]
+  learn_gamma_spin: false
+
+training:
+  seed: 42
+  adam_steps: 450
+  adam_lr: 8.0e-3
+  lbfgs_steps: 80
+  lbfgs_lr: 0.5
+  lambda_tv: 2.0e-3
+  log_weight: 1.0
+  lin_weight: 0.25
+  log_every: 25

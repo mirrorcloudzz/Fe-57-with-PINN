@@ -1,0 +1,8 @@
+# GPU training dependencies (PyTorch 2.x + core scientific stack)
+# Install PyTorch matching your CUDA version first, e.g. for CUDA 12.4:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+# Then install the remaining dependencies:
+#   pip install -r requirements.txt
+-r requirements.txt
+torch>=2.3
+tqdm>=4.66

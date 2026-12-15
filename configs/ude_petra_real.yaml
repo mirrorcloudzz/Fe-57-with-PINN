@@ -1,0 +1,59 @@
+# Track 1 (P0) Real PETRA 2026-04 Resonant Fe-57 Electron-TOF Inversion
+# Works immediately with built-in 6-point PETRA reference, OR pass --data-txt path/to/Data.txt
+# once the full 204-point spectrum and exact grazing angle/polarization metadata are received.
+
+scenario: petra_real
+petra_reference_json: data/petra_2026_04_reference.json
+data_txt: null  # Set to e.g. data/Data.txt when available
+output_dir: results/ude_petra_real
+
+experiment:
+  alpha_deg: 2.0
+  lambda_e_nm: 10.0
+  polarization: pi         # 'pi' (E_in=(0,1)) or 'sigma' (E_in=(1,0))
+  d_hat_lab: [0.0, 0.0, -1.0]
+  theta_acc_deg: 30.0
+  fwhm_ns: 2.0
+  t_min_ns: 25.0
+  t_max_ns: 150.0
+
+grid:
+  z_max_nm: 60.0
+  nz: 24
+  z_power: 1.6
+  dt_ns: 0.25
+  n_fft: 8192
+  t_end_ns: 185.0
+  use_isotropic_prop: false
+
+profile_net:
+  z_surf_scale_nm: 4.0
+  hidden_dim: 24
+  num_layers: 2
+  b_hf_bounds: [10.0, 38.0]
+  b_hf_init: 33.0
+  theta_init_deg: 90.0
+  phi_init_deg: 45.0
+  learn_b_hf: true
+  learn_theta: false
+  learn_phi: true
+  learn_t0: true
+  t0_init_ns: 2.0
+  t0_bounds_ns: [-6.0, 6.0]
+  learn_b2: true
+  b2_init: 0.05
+  b2_bounds: [0.0, 0.15]
+  learn_gamma_spin: true
+  gamma_spin_init: 0.02
+  gamma_spin_max: 0.40
+
+training:
+  seed: 42
+  adam_steps: 300
+  adam_lr: 6.0e-3
+  lbfgs_steps: 60
+  lbfgs_lr: 0.5
+  lambda_tv: 5.0e-2  # Strong TV regularization appropriate for single-view sparse data
+  log_weight: 1.0
+  lin_weight: 0.25
+  log_every: 25

@@ -1,0 +1,15 @@
+name: fe57-pinn
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy>=1.26
+  - scipy>=1.12
+  - matplotlib>=3.8
+  - pyyaml>=6.0
+  - tqdm>=4.66
+  - pip
+  - pip:
+      # For CUDA 12.4 GPU machines (Linux or Windows):
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch>=2.3

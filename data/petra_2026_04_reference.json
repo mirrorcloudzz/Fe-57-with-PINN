@@ -1,0 +1,15 @@
+{
+  "experiment": "PETRA III 2026-04 Resonant Fe-57 Electron-TOF (Data.txt)",
+  "notes": "Tabulated 6-point summary and global decay-time metrics extracted from PETRA 2026-04 analysis. Replace or supplement with full 204-point Data.txt when available.",
+  "tau_25_150_ns": 96.07,
+  "tau_25_150_err_ns": 1.10,
+  "sw11_mean_ns": 103.73,
+  "sw11_err_ns": 3.01,
+  "t_pts_ns": [25.0608, 50.0857, 80.1158, 100.1358, 125.1607, 149.1848],
+  "y_pts": [1.2362e-5, 8.4093e-6, 6.1855e-6, 5.3978e-6, 4.0705e-6, 3.4290e-6],
+  "t_grid_start_ns": 25.0608,
+  "t_grid_end_ns": 149.1848,
+  "t_grid_nbins": 125,
+  "theta_acc_deg_nominal": 30.0,
+  "lambda_imfp_nm_nominal": 10.0
+}
