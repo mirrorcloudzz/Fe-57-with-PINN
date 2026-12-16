@@ -4,7 +4,7 @@
 
 scenario: petra_real
 petra_reference_json: data/petra_2026_04_reference.json
-data_txt: null  # Set to e.g. data/Data.txt when available
+data_txt: data/PETRA_2026-04_Data.txt  # Full 204-point PETRA 2026-04 Data.txt (125 bins in 25-150 ns)
 output_dir: results/ude_petra_real
 
 experiment:
