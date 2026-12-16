@@ -38,6 +38,7 @@ Fe-57-with-PINN/
 ├── docs/
 │   └── PHYSICS_AND_ARCHITECTURE.md    # 详细数学方程、无奇点矩阵开方推导与硬约束说明
 ├── fe57_pinn/
+│   ├── checkpoint.py                  # 防崩溃原子定时保存、滚动双备份与无损断点续训工具
 │   ├── constants.py                   # 经校验的 Fe-57 核与铁 X 射线常数 + Data.txt 读取器
 │   ├── metrics.py                     # PETRA 指标（tau_25-150, 11 ns 滑窗）与剖面重构误差指标
 │   ├── physics_numpy.py               # 独立高精度 NumPy/SciPy 正演求解器（Track 1 分层 + Track 2 MoC）
@@ -108,19 +109,26 @@ python scripts/train_ude.py --config configs/ude_magnetization_twist.yaml
 
 **Track 1 — PETRA 2026-04 真实实验反演**：
 ```bash
-# 使用内置 6 点 PETRA 基准试跑：
-python scripts/train_ude.py --config configs/ude_petra_real.yaml
+# 默认已配置完整 204 点 data/PETRA_2026-04_Data.txt（25–150 ns 共 125 点），建议始终附加 --resume：
+python scripts/train_ude.py --config configs/ude_petra_real.yaml --resume
 
-# 收到实验组完整 204 点 Data.txt 与确切掠入射角后（可直接覆盖参数）：
-python scripts/train_ude.py --config configs/ude_petra_real.yaml --data-txt path/to/Data.txt
+# 也可通过 --data-txt 指定其他实验数据文件：
+python scripts/train_ude.py --config configs/ude_petra_real.yaml --data-txt path/to/Data.txt --resume
 ```
 
 **Track 2 — 1D 非线性 Maxwell–Bloch–Lindblad Causal-PINN（强 XFEL $1.5\pi$ 拉比振荡）**：
 ```bash
-python scripts/train_causal_pinn.py --config configs/pinn_1d_mbl.yaml
+python scripts/train_causal_pinn.py --config configs/pinn_1d_mbl.yaml --resume
 ```
 
-所有训练结果（`model_checkpoint.pt`、`summary.json`、独立盲测 2×2 诊断图 `*.png`）将自动保存在 `results/` 对应子目录下。
+#### 定时保存与防崩溃断点续训（Checkpoint & Resume）
+
+`train_ude.py` 与 `train_causal_pinn.py` 均已内置面向不稳定主机的防崩溃保存机制（`fe57_pinn/checkpoint.py`）：
+- **原子落盘 + 滚动双备份**：写入 `*.tmp` → `fsync` → 原子替换，自动维护 `checkpoint_latest.pt`、`checkpoint_backup.pt`、`checkpoint_best.pt` 及可读进度文件 `run_status.json`；若最新文件因断电损坏会自动回退至备份文件。
+- **步数 / 时间双触发 + 分块 L-BFGS**：默认按步数（`--save-every-steps`）或墙钟时间（`--save-every-sec 120`）定时保存，并将 L-BFGS 拆分为可续训分块（`--lbfgs-chunk-size`），同时捕获 `SIGINT`/`SIGTERM`/`SIGBREAK` 在退出前安全落盘。
+- **无损续训**：附加 `--resume`（等价 `--resume auto`）即可在中断/重启后使用原命令直接恢复模型权重、优化器/调度器与 RNG 状态；也可指定 `--resume path/to/checkpoint.pt`。
+
+所有训练结果（`model_checkpoint.pt`、`checkpoint_*.pt`、`run_status.json`、`summary.json`、独立盲测 2×2 诊断图 `*.png`）将自动保存在 `results/` 对应子目录下。
 
 ---
 

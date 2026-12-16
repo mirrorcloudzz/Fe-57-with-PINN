@@ -5,7 +5,8 @@ Workflow:
   1. Load multi-view synthetic benchmark (.npz) OR real PETRA 2026-04 experimental data
      (built-in 6-point reference or full 204-point Data.txt via --data-txt).
   2. Optimize `DepthProfileNet` + optional physical scalars (t0_ns, b2_eff, gamma_spin)
-     using two-stage AdamW (warmup) -> L-BFGS (high-precision refinement) with TV regularization.
+     using two-stage AdamW (warmup) -> chunked L-BFGS (high-precision refinement) with TV regularization
+     and crash-safe periodic checkpointing (atomic save + rolling backup + `--resume`).
   3. Run INDEPENDENT BLIND VERIFICATION by exporting the learned continuous profiles
      (B_hf(z), theta_M(z), phi_M(z)) into the decoupled high-resolution NumPy/SciPy solver
      (`fe57_pinn.physics_numpy.solve_stratified_grazing_slab_numpy`, nz=48, dt=0.10 ns).
@@ -16,9 +17,9 @@ Workflow:
      - Hidden internal IC(t) vs. delayed PE(t) separation.
 
 Example usage on GPU machine:
-  python scripts/train_ude.py --config configs/ude_surface_oxide.yaml
-  python scripts/train_ude.py --config configs/ude_magnetization_twist.yaml
-  python scripts/train_ude.py --config configs/ude_petra_real.yaml --data-txt path/to/Data.txt
+  python scripts/train_ude.py --config configs/ude_surface_oxide.yaml --resume
+  python scripts/train_ude.py --config configs/ude_magnetization_twist.yaml --resume
+  python scripts/train_ude.py --config configs/ude_petra_real.yaml --data-txt path/to/Data.txt --resume
 """
 
 from __future__ import annotations
@@ -41,6 +42,14 @@ import numpy as np
 import torch
 import yaml
 
+from fe57_pinn.checkpoint import (
+    InterruptGuard,
+    PeriodicCheckpointer,
+    atomic_torch_save,
+    atomic_write_json,
+    resolve_and_load_checkpoint,
+    restore_rng_state,
+)
 from fe57_pinn.constants import PETRA_T_PTS, PETRA_Y_NORM, load_petra_reference, load_tof_text_data
 from fe57_pinn.metrics import eval_petra_metrics, fit_exp_tau, profile_reconstruction_metrics
 from fe57_pinn.physics_numpy import build_depth_grid, solve_stratified_grazing_slab_numpy
@@ -97,12 +106,15 @@ def load_petra_views(cfg: dict, data_txt_override: Optional[str]) -> List[Observ
     e_in = (0.0, 1.0) if pol == "pi" else (1.0, 0.0)
     data_txt = data_txt_override or cfg.get("data_txt")
     if data_txt:
+        data_path = Path(data_txt)
+        if not data_path.is_file():
+            data_path = ROOT / data_txt
         t_obs, y_norm, sig_norm = load_tof_text_data(
-            data_txt,
+            data_path,
             t_min_ns=float(exp.get("t_min_ns", 25.0)),
             t_max_ns=float(exp.get("t_max_ns", 150.0)),
         )
-        print(f"Loaded {len(t_obs)} experimental TOF points from {data_txt}")
+        print(f"Loaded {len(t_obs)} experimental TOF points from {data_path}")
     else:
         ref_path = ROOT / cfg.get("petra_reference_json", "data/petra_2026_04_reference.json")
         ref = load_petra_reference(ref_path)
@@ -137,6 +149,16 @@ def main() -> None:
     parser.add_argument("--lbfgs-steps", type=int, default=None)
     parser.add_argument("--data-txt", type=str, default=None, help="Optional experimental Data.txt override")
     parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Resume from checkpoint ('auto' or 'latest' loads checkpoint_latest.pt with backup fallback, or pass explicit .pt path).",
+    )
+    parser.add_argument("--save-every-steps", type=int, default=None, help="Save periodic checkpoint every N AdamW steps")
+    parser.add_argument("--save-every-sec", type=float, default=None, help="Save periodic checkpoint every T wall seconds (default 120s)")
+    parser.add_argument("--lbfgs-chunk-size", type=int, default=None, help="Iterations per resumable L-BFGS chunk (default 10)")
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
@@ -214,82 +236,270 @@ def main() -> None:
     log_w = float(tr.get("log_weight", 1.0))
     lin_w = float(tr.get("lin_weight", 0.25))
     log_every = int(tr.get("log_every", 25))
+    save_every_steps = (
+        args.save_every_steps
+        if args.save_every_steps is not None
+        else int(tr.get("save_every_steps", min(25, max(1, adam_steps))))
+    )
+    save_every_sec = (
+        args.save_every_sec
+        if args.save_every_sec is not None
+        else float(tr.get("save_every_sec", 120.0))
+    )
+    lbfgs_chunk_size = (
+        args.lbfgs_chunk_size
+        if args.lbfgs_chunk_size is not None
+        else int(tr.get("lbfgs_chunk_size", 10))
+    )
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=float(tr.get("adam_lr", 1e-2)), weight_decay=1e-5)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, adam_steps), eta_min=5e-4)
+    lbfgs = torch.optim.LBFGS(
+        trainable_params,
+        lr=float(tr.get("lbfgs_lr", 0.5)),
+        max_iter=max(1, lbfgs_chunk_size),
+        history_size=30,
+        line_search_fn="strong_wolfe",
+    )
 
     history = {"step": [], "stage": [], "total_loss": [], "data_loss": [], "tv_loss": []}
+    start_adam_step = 0
+    lbfgs_iter_done = 0
+    elapsed_prior_s = 0.0
+    initial_best_loss = float("inf")
+    lbfgs_eval_counter = 0
+
+    ckpt = resolve_and_load_checkpoint(args.resume, out_dir=out_dir, map_location=device)
+    if ckpt is not None:
+        model.load_state_dict(ckpt["state_dict"])
+        start_adam_step = int(ckpt.get("adam_step", 0))
+        lbfgs_iter_done = int(ckpt.get("lbfgs_iter", 0))
+        elapsed_prior_s = float(ckpt.get("wall_seconds", 0.0))
+        initial_best_loss = float(ckpt.get("best_loss", float("inf")))
+        saved_hist = ckpt.get("history")
+        if isinstance(saved_hist, dict):
+            for k in history:
+                if k in saved_hist:
+                    history[k] = list(saved_hist[k])
+        lbfgs_eval_counter = sum(1 for s in history["stage"] if s == "lbfgs")
+
+        if "adam_optimizer_state_dict" in ckpt and ckpt["adam_optimizer_state_dict"] is not None:
+            try:
+                optimizer.load_state_dict(ckpt["adam_optimizer_state_dict"])
+            except Exception as exc:
+                print(f"[Resume] Warning: could not restore AdamW state ({exc}); continuing with fresh AdamW state.", flush=True)
+        if "adam_scheduler_state_dict" in ckpt and ckpt["adam_scheduler_state_dict"] is not None:
+            try:
+                scheduler.load_state_dict(ckpt["adam_scheduler_state_dict"])
+                scheduler.T_max = max(1, adam_steps)
+            except Exception as exc:
+                print(f"[Resume] Warning: could not restore LR scheduler ({exc}); continuing.", flush=True)
+        if "lbfgs_optimizer_state_dict" in ckpt and ckpt["lbfgs_optimizer_state_dict"] is not None:
+            try:
+                lbfgs.load_state_dict(ckpt["lbfgs_optimizer_state_dict"])
+            except Exception as exc:
+                print(f"[Resume] Warning: could not restore L-BFGS curvature state ({exc}); resetting L-BFGS history.", flush=True)
+        restore_rng_state(ckpt.get("rng_state"))
+        print(
+            f"[Resume] Continuing from stage={ckpt.get('stage', 'unknown')} "
+            f"(adam={start_adam_step}/{adam_steps}, lbfgs={lbfgs_iter_done}/{lbfgs_steps}, "
+            f"prior_wall={elapsed_prior_s:.1f}s, best_loss={initial_best_loss:.4e})",
+            flush=True,
+        )
+
+    resume_cmd = f"python scripts/train_ude.py --config {args.config} --output-dir {out_dir} --resume auto"
+    if args.adam_steps is not None:
+        resume_cmd += f" --adam-steps {args.adam_steps}"
+    if args.lbfgs_steps is not None:
+        resume_cmd += f" --lbfgs-steps {args.lbfgs_steps}"
+    if args.data_txt:
+        resume_cmd += f" --data-txt {args.data_txt}"
+
+    checkpointer = PeriodicCheckpointer(
+        out_dir=out_dir,
+        save_every_steps=save_every_steps,
+        save_every_sec=save_every_sec,
+        resume_cmd=resume_cmd,
+        initial_best_loss=initial_best_loss,
+    )
+
     t_start = time.perf_counter()
 
-    # Stage 1: AdamW warmup
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(tr.get("adam_lr", 1e-2)), weight_decay=1e-5)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, adam_steps), eta_min=5e-4)
+    def _elapsed_wall() -> float:
+        return elapsed_prior_s + (time.perf_counter() - t_start)
 
-    for step in range(1, adam_steps + 1):
-        optimizer.zero_grad()
-        loss, info = model.compute_multiview_loss(views, lambda_tv=lambda_tv, log_weight=log_w, lin_weight=lin_w)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-        optimizer.step()
-        scheduler.step()
+    def _build_payload() -> Dict[str, object]:
+        return {
+            "config": cfg,
+            "state_dict": model.state_dict(),
+            "adam_optimizer_state_dict": optimizer.state_dict(),
+            "adam_scheduler_state_dict": scheduler.state_dict(),
+            "lbfgs_optimizer_state_dict": lbfgs.state_dict(),
+            "history": history,
+        }
 
-        history["step"].append(step)
-        history["stage"].append("adamw")
-        history["total_loss"].append(info["total_loss"])
-        history["data_loss"].append(info["data_loss"])
-        history["tv_loss"].append(info["tv_loss"])
+    current_adam_step = start_adam_step
+    last_loss_val = history["total_loss"][-1] if history["total_loss"] else float("inf")
 
-        if step == 1 or step % log_every == 0 or step == adam_steps:
-            t0_v, b2_v, gam_v = [float(x.detach().cpu().item()) for x in profile_net.get_scalars()]
-            print(
-                f"[AdamW {step:4d}/{adam_steps}] loss={info['total_loss']:.4e} "
-                f"(data={info['data_loss']:.4e}, tv={info['tv_loss']:.3e}) | "
-                f"t0={t0_v:+.2f} ns, b2={b2_v:.4f}, gam={gam_v:.4f}",
-                flush=True,
-            )
-
-    # Stage 2: L-BFGS second-order refinement
-    if lbfgs_steps > 0:
-        print(f"\n--- Switching to L-BFGS refinement ({lbfgs_steps} steps) ---", flush=True)
-        lbfgs = torch.optim.LBFGS(
-            model.parameters(),
-            lr=float(tr.get("lbfgs_lr", 0.5)),
-            max_iter=lbfgs_steps,
-            history_size=30,
-            line_search_fn="strong_wolfe",
-        )
-        lbfgs_counter = [0]
-
-        def _closure() -> torch.Tensor:
-            lbfgs.zero_grad()
+    with InterruptGuard() as guard:
+        # Stage 1: AdamW warmup
+        for step in range(start_adam_step + 1, adam_steps + 1):
+            optimizer.zero_grad()
             loss, info = model.compute_multiview_loss(views, lambda_tv=lambda_tv, log_weight=log_w, lin_weight=lin_w)
             loss.backward()
-            lbfgs_counter[0] += 1
-            history["step"].append(adam_steps + lbfgs_counter[0])
-            history["stage"].append("lbfgs")
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=5.0)
+            optimizer.step()
+            scheduler.step()
+
+            current_adam_step = step
+            last_loss_val = info["total_loss"]
+            history["step"].append(step)
+            history["stage"].append("adamw")
             history["total_loss"].append(info["total_loss"])
             history["data_loss"].append(info["data_loss"])
             history["tv_loss"].append(info["tv_loss"])
-            if lbfgs_counter[0] % max(1, log_every // 2) == 0:
+
+            if step == 1 or step % log_every == 0 or step == adam_steps:
+                t0_v, b2_v, gam_v = [float(x.detach().cpu().item()) for x in profile_net.get_scalars()]
                 print(
-                    f"[L-BFGS eval {lbfgs_counter[0]:4d}] loss={info['total_loss']:.4e} "
-                    f"(data={info['data_loss']:.4e}, tv={info['tv_loss']:.3e})",
+                    f"[AdamW {step:4d}/{adam_steps}] loss={info['total_loss']:.4e} "
+                    f"(data={info['data_loss']:.4e}, tv={info['tv_loss']:.3e}) | "
+                    f"t0={t0_v:+.2f} ns, b2={b2_v:.4f}, gam={gam_v:.4f}",
                     flush=True,
                 )
-            return loss
 
-        lbfgs.step(_closure)
+            if guard.interrupted:
+                checkpointer.save(
+                    _build_payload(),
+                    metric_loss=last_loss_val,
+                    status="interrupted",
+                    stage="adamw",
+                    adam_step=current_adam_step,
+                    adam_total=adam_steps,
+                    lbfgs_iter=lbfgs_iter_done,
+                    lbfgs_total=lbfgs_steps,
+                    elapsed_wall_s=_elapsed_wall(),
+                )
+                print(f"[Interrupted] Resume anytime with:\n  {resume_cmd}", flush=True)
+                sys.exit(130)
 
-    wall_s = time.perf_counter() - t_start
+            if checkpointer.should_save(step, force=(step == adam_steps)):
+                checkpointer.save(
+                    _build_payload(),
+                    metric_loss=last_loss_val,
+                    status="running",
+                    stage="adamw",
+                    adam_step=current_adam_step,
+                    adam_total=adam_steps,
+                    lbfgs_iter=lbfgs_iter_done,
+                    lbfgs_total=lbfgs_steps,
+                    elapsed_wall_s=_elapsed_wall(),
+                )
+
+        # Stage 2: Chunked resumable L-BFGS second-order refinement
+        if lbfgs_steps > 0 and lbfgs_iter_done < lbfgs_steps:
+            print(
+                f"\n--- Switching to chunked L-BFGS refinement "
+                f"({lbfgs_iter_done} -> {lbfgs_steps} iters, chunk={lbfgs_chunk_size}) ---",
+                flush=True,
+            )
+            first_param = trainable_params[0]
+
+            while lbfgs_iter_done < lbfgs_steps:
+                chunk = min(lbfgs_chunk_size, lbfgs_steps - lbfgs_iter_done)
+                max_eval_chunk = max(chunk * 5, chunk + 4)
+                lbfgs.param_groups[0]["max_iter"] = chunk
+                lbfgs.param_groups[0]["max_eval"] = max_eval_chunk
+
+                prev_state_iter = int(lbfgs.state[first_param].get("n_iter", 0))
+                chunk_evals = [0]
+                chunk_last_info: Dict[str, float] = {}
+
+                def _closure() -> torch.Tensor:
+                    nonlocal lbfgs_eval_counter
+                    lbfgs.zero_grad()
+                    loss, info = model.compute_multiview_loss(views, lambda_tv=lambda_tv, log_weight=log_w, lin_weight=lin_w)
+                    loss.backward()
+                    lbfgs_eval_counter += 1
+                    chunk_evals[0] += 1
+                    chunk_last_info.update(info)
+                    history["step"].append(adam_steps + lbfgs_eval_counter)
+                    history["stage"].append("lbfgs")
+                    history["total_loss"].append(info["total_loss"])
+                    history["data_loss"].append(info["data_loss"])
+                    history["tv_loss"].append(info["tv_loss"])
+                    if lbfgs_eval_counter % max(1, log_every // 2) == 0:
+                        print(
+                            f"[L-BFGS eval {lbfgs_eval_counter:4d}] loss={info['total_loss']:.4e} "
+                            f"(data={info['data_loss']:.4e}, tv={info['tv_loss']:.3e})",
+                            flush=True,
+                        )
+                    return loss
+
+                lbfgs.step(_closure)
+                new_state_iter = int(lbfgs.state[first_param].get("n_iter", prev_state_iter + chunk))
+                delta_iter = max(0, new_state_iter - prev_state_iter)
+                if "total_loss" in chunk_last_info:
+                    last_loss_val = chunk_last_info["total_loss"]
+
+                converged_early = (chunk_evals[0] <= 1) or (delta_iter < chunk and chunk_evals[0] < max_eval_chunk)
+                if converged_early:
+                    lbfgs_iter_done = lbfgs_steps
+                    print(
+                        f"  [L-BFGS converged early after +{delta_iter} iters] loss={last_loss_val:.4e}",
+                        flush=True,
+                    )
+                else:
+                    lbfgs_iter_done = min(lbfgs_steps, lbfgs_iter_done + delta_iter)
+
+                if guard.interrupted:
+                    checkpointer.save(
+                        _build_payload(),
+                        metric_loss=last_loss_val,
+                        status="interrupted",
+                        stage="lbfgs",
+                        adam_step=current_adam_step,
+                        adam_total=adam_steps,
+                        lbfgs_iter=lbfgs_iter_done,
+                        lbfgs_total=lbfgs_steps,
+                        elapsed_wall_s=_elapsed_wall(),
+                    )
+                    print(f"[Interrupted] Resume anytime with:\n  {resume_cmd}", flush=True)
+                    sys.exit(130)
+
+                checkpointer.save(
+                    _build_payload(),
+                    metric_loss=last_loss_val,
+                    status="running",
+                    stage="lbfgs",
+                    adam_step=current_adam_step,
+                    adam_total=adam_steps,
+                    lbfgs_iter=lbfgs_iter_done,
+                    lbfgs_total=lbfgs_steps,
+                    elapsed_wall_s=_elapsed_wall(),
+                )
+                if converged_early:
+                    break
+
+    wall_s = _elapsed_wall()
     print(f"\nTraining finished in {wall_s:.1f} s.", flush=True)
 
-    # Save PyTorch checkpoint
-    torch.save(
-        {
-            "config": cfg,
-            "state_dict": model.state_dict(),
-            "history": history,
-            "wall_seconds": wall_s,
-        },
-        out_dir / "model_checkpoint.pt",
+    # Save final PyTorch checkpoint (atomic) + completed status
+    final_payload = _build_payload()
+    final_payload["wall_seconds"] = wall_s
+    checkpointer.save(
+        final_payload,
+        metric_loss=last_loss_val,
+        status="completed",
+        stage="completed",
+        adam_step=current_adam_step,
+        adam_total=adam_steps,
+        lbfgs_iter=lbfgs_iter_done,
+        lbfgs_total=lbfgs_steps,
+        elapsed_wall_s=wall_s,
     )
+    atomic_torch_save(final_payload, out_dir / "model_checkpoint.pt")
 
     # -----------------------------------------------------------------------
     # INDEPENDENT BLIND VERIFICATION (decoupled fine-grid NumPy/SciPy solver)
@@ -388,7 +598,7 @@ def main() -> None:
                 f"<tau_11>={ev['sw11_mean_ns']:.2f} ns, RMS_loc={ev['rms_loc_ns']:.1f} ns, cnt={ev['rms_counts_pct']:.2f}%"
             )
 
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_write_json(out_dir / "summary.json", summary)
 
     # Save 2x2 publication-quality diagnostic figure
     fig, axes = plt.subplots(2, 2, figsize=(12.6, 8.4), dpi=220)
